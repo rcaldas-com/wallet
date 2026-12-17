@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { getCurrentUser, hasRole, MASTER_ADMIN_EMAIL } from '@/app/lib/auth';
+import { getCurrentUser, hasRole, isMasterAdmin } from '@/app/lib/auth';
 import { buildOverview } from '@/app/lib/overview';
 import { listTrippedCoins } from '@/app/lib/price-monitor';
 import Header from '@/app/components/header';
@@ -148,7 +148,7 @@ export default async function AdminOverviewPage() {
                         </p>
                         <p className="text-sm text-gray-400 dark:text-zinc-500">{u.email}</p>
                       </div>
-                      {u.userId !== user._id && u.email && u.email.toLowerCase() !== MASTER_ADMIN_EMAIL && (
+                      {u.userId !== user._id && u.email && !isMasterAdmin(u.email) && (
                         <ImpersonateButton userId={u.userId} userName={u.name} userEmail={u.email} />
                       )}
                     </div>

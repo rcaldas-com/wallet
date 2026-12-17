@@ -2,6 +2,7 @@ import { cache } from 'react';
 import { ObjectId } from 'mongodb';
 import clientPromise from './mongodb';
 import { AuthUser, UserRole } from './definitions';
+import { isMasterAdmin } from './master-admin';
 
 const VALID_ROLES = new Set<UserRole>(['admin', 'wallet', 'digitar']);
 
@@ -15,7 +16,7 @@ function normalizeRoles(user: Record<string, unknown>): UserRole[] {
       )
     : [];
 
-  if ((globalRole === 'admin' || email.toLowerCase() === 'rclgsm@gmail.com') && !roles.includes('admin')) {
+  if ((globalRole === 'admin' || isMasterAdmin(email)) && !roles.includes('admin')) {
     roles.push('admin');
   }
 

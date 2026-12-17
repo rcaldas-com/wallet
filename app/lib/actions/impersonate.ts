@@ -2,7 +2,7 @@
 
 import { cookies } from 'next/headers';
 import { ObjectId } from 'mongodb';
-import { getRealSessionUserId, hasRole, MASTER_ADMIN_EMAIL } from '@/app/lib/auth';
+import { getRealSessionUserId, hasRole, isMasterAdmin } from '@/app/lib/auth';
 import { getUserById } from '@/app/lib/data';
 import { signSessionToken } from '@/app/lib/session';
 
@@ -38,7 +38,7 @@ export async function startImpersonation(userId: string): Promise<ImpersonateSta
     if (!target) return { ok: false, error: 'Usuário não encontrado' };
     // O web esconde o botão pro admin principal só na tela; aqui a recusa
     // também vale no servidor, já que Server Action é chamável direto.
-    if (target.email.toLowerCase() === MASTER_ADMIN_EMAIL) {
+    if (isMasterAdmin(target.email)) {
       return { ok: false, error: 'Não é possível ver como o administrador principal' };
     }
 
