@@ -3,7 +3,7 @@ import { logoutAction } from '@/app/lib/actions/users';
 import type { UserSession } from '@/app/lib/definitions';
 import ThemeToggle from './theme-toggle';
 
-export type NavKey = 'dashboard' | 'overview' | 'deposit' | 'withdraw' | 'issuers';
+export type NavKey = 'dashboard' | 'overview' | 'users' | 'deposit' | 'withdraw' | 'issuers';
 
 // Mesmo conjunto de links em toda página com header — antes cada page.tsx
 // montava seu próprio <header> com um subconjunto diferente de links
@@ -18,6 +18,7 @@ export type NavKey = 'dashboard' | 'overview' | 'deposit' | 'withdraw' | 'issuer
 const ADMIN_NAV: { key: NavKey; href: string; label: string }[] = [
   { key: 'dashboard', href: '/dashboard', label: 'Início' },
   { key: 'overview', href: '/dashboard/admin/overview', label: 'Visão geral' },
+  { key: 'users', href: '/dashboard/admin/users', label: 'Usuários' },
   { key: 'deposit', href: '/dashboard/admin/deposit', label: 'Depósito' },
   { key: 'withdraw', href: '/dashboard/admin/withdraw', label: 'Saques' },
   { key: 'issuers', href: '/dashboard/admin/issuers', label: 'Issuers' },

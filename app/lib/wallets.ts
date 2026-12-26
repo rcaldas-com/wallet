@@ -3,6 +3,7 @@ import { ObjectId } from 'mongodb';
 import clientPromise from './mongodb';
 import { getAccountBalances, dropOperationalNativeXlm, type RawBalance } from './stellar';
 import { getBitcoinBalance } from './bitcoin';
+import { openSecret, walletSecretContext } from './secret-box';
 
 const CCXT_URL = process.env.CCXT_URL || 'http://ccxt:8000';
 
@@ -23,7 +24,8 @@ export type WalletRead = {
 type WalletDocLite = { userId: string; key: string; type: string; secret?: string | null };
 
 // Wallets com secret — server-only, nunca exposto ao client. O secret só é
-// necessário para exchanges (Binance), não para chaves públicas.
+// necessário para exchanges (Binance), não para chaves públicas. Vem como
+// está no banco (cifrado, ver secret-box.ts); readWallet abre na hora de usar.
 export async function listWalletsForReading(filter?: { userId?: string }): Promise<WalletDocLite[]> {
   const client = await clientPromise;
   const query = filter?.userId ? { user: new ObjectId(filter.userId) } : {};
@@ -86,7 +88,14 @@ export async function readWallet(w: WalletDocLite): Promise<WalletRead> {
 
   if (w.type === 'binance' || w.type === 'bybit' || w.type === 'okx') {
     if (!w.secret) return { ...base, balances: [], status: 'erro' };
-    const balances = await readExchangeBalance(w.type, w.key, w.secret);
+    let apiSecret: string;
+    try {
+      apiSecret = openSecret(w.secret, walletSecretContext(w.key));
+    } catch (err) {
+      console.error(`Secret da exchange ${w.type} inutilizável:`, err);
+      return { ...base, balances: [], status: 'erro' };
+    }
+    const balances = await readExchangeBalance(w.type, w.key, apiSecret);
     if (balances === null) return { ...base, balances: [], status: 'erro' };
     return { ...base, balances, status: 'ok' };
   }

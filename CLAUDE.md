@@ -24,7 +24,8 @@ This is **not** a ledger in a database — balances live on-chain.
   trading project (`~/tickbt`).
 - **Reuses existing Mongo collections** rather than inventing new ones:
   `wallet` (custodial: user/type/key/secret), `issuer`
-  (name/public_key/secret — issuer secrets come from Mongo, not `.env`),
+  (name/public_key/secret — issuer secrets come from Mongo, not `.env`;
+  encrypted at rest since 12/2026, see "Secrets cifradas"),
   `deposit`, `withdraw`. `MAIN_WALLET` (env var name only — the secret
   that funds new accounts) is the one new env var this feature needed.
 
@@ -132,6 +133,57 @@ são limpos em erro. **Sem rascunho em IndexedDB de propósito**, ao contrário
 do car: depósito/saque executam on-chain antes de responder, então uma falha
 sem resposta pode ter executado — restaurar o formulário pronto pra reenviar
 facilitaria depósito em dobro. A mensagem manda conferir o histórico antes.
+
+## Secrets cifradas no banco (`lib/secret-box.ts`, desde 12/2026)
+
+`wallet.secret` (contas custodiadas e API secret de exchange) e `issuer.secret`
+ficam cifradas com AES-256-GCM: `enc:v1:<iv>:<cifra+tag>`, com
+`wallet:<key>` / `issuer:<public_key>` como dado autenticado (a cifra de um
+documento não abre em outro). A chave é `WALLET_SECRETS_KEY` (32 bytes base64),
+só no `.env.wallet`. Perdê-la = perder todas as carteiras e os issuers.
+
+- Assinar sempre por `walletKeypair()` / `issuerKeypair()` (stellar.ts): abrem a
+  secret e conferem que ela é da chave pública do documento. Nunca
+  `Keypair.fromSecret(doc.secret)` direto.
+- Gravar secret nova sempre com `sealSecret()`. Sem chave, a gravação recusa.
+- Texto puro ainda abre (com aviso no log) pra não quebrar documento antigo ou
+  cadastrado à mão; `scripts/cifrar-secrets.mjs` cifra os que faltarem (roda
+  dentro do container, pela entrada padrão, `--simular` primeiro).
+- Dev tem chave própria: depois de um restore de prod, as secrets não abrem no
+  dev, de propósito (antes o dev recebia as chaves de mainnet em texto puro).
+- Não protege contra quem invade o próprio container do wallet (tem chave e
+  banco); protege dumps, backups, restore pro dev e os outros apps com a
+  mesma `MONGO_URI`.
+- Na conversão, a chave do issuer de destino é aberta ANTES da perna de saída:
+  falhar depois de debitar o usuário seria uma conversão pela metade.
+
+## Carteira custodiada: criação só manual (tela Usuários)
+
+`/dashboard/admin/users`: quem tem o papel `wallet` (dado no web) ou já tem
+carteira. "Criar carteira" (`createCustodialWallet`) cria a conta on-chain
+financiada com `STELLAR_INITIAL_BALANCE` da MAIN_WALLET; "Recarregar XLM" manda
+`STELLAR_RESERVE_TOPUP`. Mostra o XLM livre da MAIN e quantas contas ainda dá
+pra criar. Até 12/2026 a carteira nascia sozinha no primeiro depósito; agora o
+depósito recusa usuário sem carteira e o seletor só lista quem tem — gasto de
+XLM da MAIN é sempre um clique do admin (decisão do usuário: um flood de
+cadastros não pode esvaziar a MAIN). O web nunca criou chave no cadastro.
+
+`createCustodialWallet` grava o documento (cifrado) ANTES de criar a conta, e
+só apaga se a conta comprovadamente não existir; trava no Redis contra clique
+duplo (testado: duas chamadas simultâneas, só uma cria).
+
+## Exclusão de usuário: `POST /api/internal/user-wallets/{preview,close}`
+
+A varredura (tokens nossos voltam ao issuer, de terceiros e XLM vão pra MAIN,
+`accountMerge` da conta) saiu do web (`lib/wallet-sweep.ts`, apagado) pra
+`lib/wallet-close.ts`. O web chama pela rede interna e não tem mais nada da
+Stellar nem a MAIN_WALLET. Destinos fixos no código, nunca da requisição.
+`close` também apaga todos os docs de carteira do usuário, só se tudo deu certo.
+
+Autorização (`lib/internal-admin.ts`): `x-internal-secret` =
+`INTERNAL_TICK_SECRET` **e** `x-admin-session` = token de sessão de um admin
+(o web repassa o cookie `userId` de quem clicou). Recusa o admin principal
+como alvo. Testado na testnet de ponta a ponta (12/2026).
 
 ## Impersonation ("ver como o usuário")
 

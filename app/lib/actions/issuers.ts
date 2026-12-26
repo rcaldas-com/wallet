@@ -5,6 +5,7 @@ import { revalidatePath } from 'next/cache';
 import { requireAdmin } from '@/app/lib/auth';
 import clientPromise from '@/app/lib/mongodb';
 import { provisionAccount } from '@/app/lib/stellar';
+import { issuerSecretContext, sealSecret } from '@/app/lib/secret-box';
 
 export type IssuerActionState = {
   success: boolean;
@@ -45,6 +46,16 @@ export async function createIssuer(
     return { success: false, message: 'Chave secreta inválida.' };
   }
 
+  // Cifra antes de tocar no banco: sem WALLET_SECRETS_KEY, recusa o cadastro
+  // em vez de gravar a secret em texto puro.
+  let sealed: string;
+  try {
+    sealed = sealSecret(secret, issuerSecretContext(publicKey));
+  } catch (err) {
+    console.error('Falha ao cifrar a secret do issuer:', err);
+    return { success: false, message: 'Não foi possível cifrar a secret (WALLET_SECRETS_KEY ausente ou inválida).' };
+  }
+
   const client = await clientPromise;
   const db = client.db();
 
@@ -56,7 +67,7 @@ export async function createIssuer(
   await db.collection('issuer').insertOne({
     name,
     public_key: publicKey,
-    secret,
+    secret: sealed,
     displayName: displayName || null,
     mirror: mirror || null,
   });

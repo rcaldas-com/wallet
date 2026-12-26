@@ -3,21 +3,78 @@ import { ObjectId } from 'mongodb';
 import clientPromise from './mongodb';
 import { FileAttachment, Movement, PendingWithdraw, UserOption } from './definitions';
 import type { LedgerEvent } from './positions';
+import { MASTER_ADMIN_EMAIL, isMasterAdmin } from './master-admin';
 
-// Usuários para o seletor do admin (sem dados sensíveis).
-export async function listUsers(): Promise<UserOption[]> {
+// Só quem já tem carteira custodiada — seletor do depósito, que não cria
+// carteira (ver createCustodialWallet em stellar.ts).
+export async function listUsersWithCustodialWallet(): Promise<UserOption[]> {
   const client = await clientPromise;
-  const docs = await client
-    .db()
+  const db = client.db();
+  // find em vez de distinct: o cliente usa a Stable API estrita
+  // (mongodb.ts, apiStrict), que não aceita o comando distinct.
+  const owners = await db
+    .collection('wallet')
+    .find({ type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] } }, { projection: { user: 1 } })
+    .toArray();
+  const ids = [...new Map(owners.filter((w) => w.user).map((w) => [w.user.toString(), w.user])).values()];
+  if (ids.length === 0) return [];
+  const docs = await db
     .collection('user')
-    .find({ isActive: { $ne: false } }, { projection: { name: 1, email: 1 } })
+    .find({ _id: { $in: ids }, isActive: { $ne: false } }, { projection: { name: 1, email: 1 } })
     .sort({ name: 1 })
     .toArray();
-  return docs.map((d) => ({
-    _id: d._id.toString(),
-    name: d.name,
-    email: d.email,
-  }));
+  return docs.map((d) => ({ _id: d._id.toString(), name: d.name, email: d.email }));
+}
+
+export type WalletUserAdminRow = {
+  userId: string;
+  name: string;
+  email: string;
+  // Tem o papel 'wallet' (dado no web, em Configurações > Usuários) ou é admin.
+  enabled: boolean;
+  isActive: boolean;
+  custodialKey: string | null;
+};
+
+// Tela Usuários: quem está habilitado a usar o wallet e/ou já tem carteira
+// custodiada (inclusive quem perdeu o papel depois — a carteira continua lá).
+export async function listWalletUsersAdmin(): Promise<WalletUserAdminRow[]> {
+  const client = await clientPromise;
+  const db = client.db();
+  const custodial = await db
+    .collection('wallet')
+    .find({ type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] } }, { projection: { user: 1, key: 1, type: 1 } })
+    .toArray();
+  // 'main' tem prioridade sobre 'stellar' (mesma regra de getUserMainWallet).
+  const keyByUser = new Map<string, string>();
+  for (const w of custodial.sort((a, b) => (a.type === 'main' ? 1 : 0) - (b.type === 'main' ? 1 : 0))) {
+    if (w.user) keyByUser.set(w.user.toString(), w.key as string);
+  }
+
+  const or: Record<string, unknown>[] = [
+    { roles: 'wallet' },
+    { globalRole: 'admin' },
+    { _id: { $in: [...keyByUser.keys()].map((id) => new ObjectId(id)) } },
+  ];
+  if (MASTER_ADMIN_EMAIL) or.push({ email: MASTER_ADMIN_EMAIL });
+
+  const docs = await db
+    .collection('user')
+    .find({ $or: or }, { projection: { name: 1, email: 1, roles: 1, globalRole: 1, isActive: 1 } })
+    .sort({ name: 1 })
+    .toArray();
+  return docs.map((d) => {
+    const userId = d._id.toString();
+    const roles: unknown[] = Array.isArray(d.roles) ? d.roles : [];
+    return {
+      userId,
+      name: d.name || '(sem nome)',
+      email: d.email || '',
+      enabled: roles.includes('wallet') || d.globalRole === 'admin' || isMasterAdmin(d.email),
+      isActive: d.isActive !== false,
+      custodialKey: keyByUser.get(userId) ?? null,
+    };
+  });
 }
 
 // Nome de um usuário por id.
