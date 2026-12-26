@@ -225,7 +225,10 @@ histórico (`5ea72ee6fd77aea21a8bab9d`, 1 depósito e 2 saques entre 12/2021 e
 
 A varredura saiu do web (`lib/wallet-sweep.ts`, apagado). O web chama pela
 rede interna e não tem mais nada da Stellar nem a MAIN_WALLET. `close` usa
-`reason: 'user-deletion'`.
+`reason: 'user-deletion'`. Depois do wallet o web chama o car (mesmo esquema)
+e só então apaga o usuário; se o car falhar, o admin repete a exclusão e o
+`close` roda de novo sem carteira ativa. Por isso o doc marcador só é gravado
+se ainda não houver encerramento por exclusão daquele usuário.
 
 Autorização (`lib/internal-admin.ts`): `x-internal-secret` =
 `INTERNAL_TICK_SECRET` **e** `x-admin-session` = token de sessão de um admin

@@ -395,7 +395,12 @@ export async function closeUserWallets(
         db.collection('conversion').countDocuments({ user: uid }),
         db.collection('walletClosure').countDocuments({ user: uid, status: { $ne: 'failed' } }),
       ]);
-      if (deposits + withdraws + conversions + closures > 0) {
+      // Exclusão repetida (o wallet encerrou e uma etapa seguinte no web ou no
+      // car falhou): o encerramento por exclusão já guardou quem era.
+      const alreadyRecorded = await db
+        .collection('walletClosure')
+        .countDocuments({ user: uid, reason: 'user-deletion', status: { $ne: 'failed' } });
+      if (deposits + withdraws + conversions + closures > 0 && alreadyRecorded === 0) {
         await db.collection('walletClosure').insertOne({
           ...identity,
           walletKey: null,
