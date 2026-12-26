@@ -482,12 +482,13 @@ export async function withdrawCoin(params: {
 
 // --- Conversão: troca custodiada entre moedas do usuário ---
 //
-// Sem path payment/AMM/DEX: como somos o issuer de todos os tokens próprios
-// e a MAIN_WALLET já é o lastro real de XLM, a troca é feita devolvendo a
-// moeda de saída ao issuer dela (ou pra MAIN_WALLET, se for XLM) e emitindo
-// a moeda de entrada do issuer dela (ou da MAIN_WALLET, se for XLM) — nos
-// valores já calculados pela cotação em quotes.ts (essa função só executa a
-// mecânica, não calcula preço, pra evitar import circular com quotes.ts).
+// Sem path payment/AMM/DEX: como somos o issuer de todos os tokens (o XLM
+// incluído, ver abaixo), a troca é feita em duas transações, sem passar pela
+// MAIN_WALLET: o usuário devolve a moeda de saída ao issuer dela (queima) e o
+// issuer da moeda de entrada emite pro usuário — nos valores já calculados
+// pela cotação em quotes.ts (essa função só executa a mecânica, não calcula
+// preço, pra evitar import circular com quotes.ts). A MAIN_WALLET só entra se
+// faltar XLM nativo de reserva na conta do usuário (topUpReserve).
 
 export type ConversionResult = { ok: true } | { ok: false; error: string };
 
