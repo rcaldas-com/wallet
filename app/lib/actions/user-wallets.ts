@@ -6,7 +6,7 @@ import { isMasterAdmin, requireAdmin } from '@/app/lib/auth';
 import { getUserById } from '@/app/lib/data';
 import clientPromise from '@/app/lib/mongodb';
 import { createCustodialWallet, topUpCustodialWallet } from '@/app/lib/stellar';
-import { closeUserWallets, previewUserWalletsClose, type SweepPreview } from '@/app/lib/wallet-close';
+import { WalletCloseError, closeUserWallets, previewUserWalletsClose, type SweepPreview } from '@/app/lib/wallet-close';
 
 export type UserWalletActionState = { success: boolean; message: string };
 
@@ -83,8 +83,14 @@ export async function removeUserWalletAction(userId: string): Promise<UserWallet
   } catch (err) {
     console.error(`Falha ao remover a carteira de ${userId}:`, err);
     revalidatePath('/dashboard/admin/users');
-    const detail = err instanceof Error ? err.message : String(err);
-    return { success: false, message: `Falha ao encerrar a carteira: ${detail}. O que já foi feito ficou registrado no histórico.` };
+    const detail = (err instanceof Error ? err.message : String(err)).replace(/\.+$/, '');
+    const partial = err instanceof WalletCloseError && err.partial;
+    return {
+      success: false,
+      message: partial
+        ? `Encerramento interrompido no meio: ${detail}. O que já entrou na rede está registrado na carteira encerrada (marcada como interrompida); confira antes de tentar de novo.`
+        : `A carteira não foi encerrada, nada mudou: ${detail}.`,
+    };
   }
 
   const client = await clientPromise;

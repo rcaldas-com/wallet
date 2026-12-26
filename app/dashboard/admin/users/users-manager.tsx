@@ -178,6 +178,9 @@ function ClosureList({ closures, network }: { closures: ClosureSummary[]; networ
                 </span>
               )}
             </p>
+            {c.status === 'pending' && c.error && (
+              <p className="text-xs text-red-700 dark:text-red-300 break-all">{c.error}</p>
+            )}
             {c.walletKey && (
               <a
                 href={explorer(network, 'account', c.walletKey)}

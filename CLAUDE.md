@@ -198,8 +198,16 @@ financeiras).
 - A coleção `walletClosure` guarda um doc por conta encerrada: nome e email do
   usuário naquele momento, o motivo, as linhas varridas com `valueBrl` e os
   hashes das txs (`mainTrust`/`sweep`/`merge`). O doc nasce `pending` ANTES da
-  primeira tx e vira `done` no fim. Se ficar `pending`, ou se tiver `txs.sweep`
-  sem `done`, o encerramento parou no meio e precisa ser conferido on-chain.
+  primeira tx e vira `done` no fim. Se nenhuma tx entrou e a rede recusou de
+  forma definitiva (com `result_codes`), vira `failed` com `error`: fica no
+  banco, mas fora da tela, do histórico e das contagens (`NOT_FAILED` em
+  `data-wallet.ts`). Se ficar `pending` (alguma tx entrou, ou um envio ficou
+  sem resposta), o encerramento parou no meio e precisa ser conferido on-chain.
+- Conta abaixo da reserva mínima (0.5 × (2 + subentries + sponsoring −
+  sponsored)) não paga nem a taxa do `accountMerge` (`tx_insufficient_balance`).
+  A prévia e o encerramento bloqueiam antes de gravar qualquer coisa e mandam
+  usar "Recarregar XLM". Aconteceu em prod em 26/12/2026: uma conta com
+  1,0000001 XLM deixou um `pending` sem txs, que foi corrigido à mão para `failed`.
 - Na exclusão de um usuário sem carteira custodiada mas com movimentações, um
   doc marcador (`walletKey: null`) guarda o nome e o email.
 - As linhas não operacionais de `walletClosure` entram no ledger (posições) e

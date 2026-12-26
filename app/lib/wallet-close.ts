@@ -79,8 +79,24 @@ async function blockingReason(userId: string, wallets: WalletRow[]): Promise<str
   return null;
 }
 
+// Envio sem resposta definitiva (timeout, rede): a transação pode ter entrado
+// no ledger. O encerramento fica 'pending' para conferir on-chain.
+class SubmitUncertainError extends Error {}
+
+// Falha no encerramento depois do registro gravado. `partial`: alguma
+// transação entrou (ou pode ter entrado), confira o walletClosure 'pending'.
+export class WalletCloseError extends Error {
+  constructor(
+    message: string,
+    readonly partial: boolean,
+  ) {
+    super(message);
+  }
+}
+
 // O Horizon devolve os motivos reais em response.data.extras.result_codes; o
-// erro cru do axios não mostra. Relança com os códigos no texto.
+// erro cru do axios não mostra. Relança com os códigos no texto. Com códigos é
+// recusa definitiva (nada entrou no ledger); sem, é incerto.
 async function submitOrThrow(
   server: Horizon.Server,
   tx: Parameters<Horizon.Server['submitTransaction']>[0],
@@ -92,8 +108,25 @@ async function submitOrThrow(
     const codes = (err as { response?: { data?: { extras?: { result_codes?: unknown } } } })?.response?.data
       ?.extras?.result_codes;
     if (codes) throw new Error(`${label}: Horizon recusou (${JSON.stringify(codes)})`);
-    throw err;
+    throw new SubmitUncertainError(`${label}: sem resposta definitiva da rede (${(err as Error)?.message ?? err})`);
   }
+}
+
+// Conta abaixo da reserva mínima não paga nem a taxa (tx_insufficient_balance),
+// nem a do accountMerge que liberaria a reserva. Folga de 0.01 XLM para as
+// taxas. Retorna a mensagem de bloqueio, ou null.
+const BASE_RESERVE = 0.5;
+const FEE_MARGIN = 0.01;
+function reserveShortfall(account: Horizon.AccountResponse): string | null {
+  const raw = account as unknown as { num_sponsoring?: number; num_sponsored?: number };
+  const entries = 2 + Number(account.subentry_count) + Number(raw.num_sponsoring ?? 0) - Number(raw.num_sponsored ?? 0);
+  const minimum = entries * BASE_RESERVE;
+  const native = parseFloat(account.balances.find((b) => b.asset_type === 'native')?.balance ?? '0');
+  if (native - minimum >= FEE_MARGIN) return null;
+  return (
+    `A carteira ${account.accountId()} tem ${native} XLM e a reserva mínima dela é ${minimum} XLM: ` +
+    `sem folga para as taxas, a rede recusa o encerramento. Use "Recarregar XLM" antes.`
+  );
 }
 
 export type SweepBalanceLine = { coin: string; amount: string; destination: 'issuer' | 'main' };
@@ -113,13 +146,16 @@ export async function previewUserWalletsClose(userId: string): Promise<SweepPrev
   const result: { key: string; lines: SweepBalanceLine[]; willCloseAccount: boolean }[] = [];
 
   for (const wallet of wallets.filter(isCustodialStellar)) {
-    let balances: Horizon.HorizonApi.BalanceLine[];
+    let account: Horizon.AccountResponse;
     try {
-      balances = (await server.loadAccount(wallet.key)).balances;
+      account = await server.loadAccount(wallet.key);
     } catch (err) {
       if (isNotFound(err)) continue;
       throw err;
     }
+    const shortfall = reserveShortfall(account);
+    if (shortfall) return { blocked: true, reason: shortfall };
+    const balances = account.balances;
 
     const lines: SweepBalanceLine[] = [];
     for (const b of balances) {
@@ -189,16 +225,25 @@ export async function closeUserWallets(
   const main = custodial.length > 0 ? getMainWallet() : null;
   const closed: string[] = [];
 
+  // Carrega todas as contas e confere a reserva antes de registrar ou mover
+  // qualquer coisa (mesma checagem da prévia).
+  const accounts = new Map<string, Horizon.AccountResponse | null>();
+  for (const wallet of custodial) {
+    try {
+      const acc = await server.loadAccount(wallet.key);
+      const shortfall = reserveShortfall(acc);
+      if (shortfall) throw new Error(shortfall);
+      accounts.set(wallet.key, acc);
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+      accounts.set(wallet.key, null); // conta nunca existiu on-chain, ou já encerrada
+    }
+  }
+
   for (const wallet of custodial) {
     const userKp = keypairs.get(wallet.key)!;
     const now = new Date();
-
-    let account: Horizon.AccountResponse | null = null;
-    try {
-      account = await server.loadAccount(wallet.key);
-    } catch (err) {
-      if (!isNotFound(err)) throw err; // conta nunca existiu on-chain, ou já encerrada
-    }
+    const account = accounts.get(wallet.key) ?? null;
 
     const nonNative = (account?.balances ?? []).filter(
       (b): b is Horizon.HorizonApi.BalanceLineAsset => b.asset_type !== 'native' && 'asset_code' in b,
@@ -236,86 +281,105 @@ export async function closeUserWallets(
       lines,
       txs: {},
     });
-    const setTx = (name: string, hash: string) =>
-      db.collection('walletClosure').updateOne({ _id: closure.insertedId }, { $set: { [`txs.${name}`]: hash } });
+    let txsRecorded = 0;
+    const setTx = (name: string, hash: string) => {
+      txsRecorded += 1;
+      return db.collection('walletClosure').updateOne({ _id: closure.insertedId }, { $set: { [`txs.${name}`]: hash } });
+    };
 
-    if (account) {
-      // 1) Devolve cada token: ao issuer se for nosso, senão para a MAIN_WALLET.
-      if (toSweep.length > 0) {
-        // Pagamento para quem não confia no ativo falha (op_no_trust): antes,
-        // garante na MAIN a trustline de cada token de terceiros com saldo
-        // (ex.: AQUA), preservando o valor em vez de queimar no issuer.
-        const foreign = toSweep.filter((b) => !ourIssuer(b));
-        if (foreign.length > 0) {
-          const mainAccount = await loadAccountWithRetry(server, main!.publicKey());
-          const mainTrusts = new Set(
-            mainAccount.balances
-              .filter((b): b is Horizon.HorizonApi.BalanceLineAsset => b.asset_type !== 'native' && 'asset_code' in b)
-              .map((b) => `${b.asset_code}:${b.asset_issuer}`),
-          );
-          const missing = foreign.filter((b) => !mainTrusts.has(`${b.asset_code}:${b.asset_issuer}`));
-          if (missing.length > 0) {
-            let trustBuilder = new TransactionBuilder(mainAccount, {
-              fee: await baseFee(server),
-              networkPassphrase: NETWORK_PASSPHRASE,
-            });
-            for (const b of missing) {
-              trustBuilder = trustBuilder.addOperation(
-                Operation.changeTrust({ asset: new Asset(b.asset_code, b.asset_issuer) }),
-              );
+    try {
+      if (account) {
+        // 1) Devolve cada token: ao issuer se for nosso, senão para a MAIN_WALLET.
+        if (toSweep.length > 0) {
+          // Pagamento para quem não confia no ativo falha (op_no_trust): antes,
+          // garante na MAIN a trustline de cada token de terceiros com saldo
+          // (ex.: AQUA), preservando o valor em vez de queimar no issuer.
+          const foreign = toSweep.filter((b) => !ourIssuer(b));
+          if (foreign.length > 0) {
+            const mainAccount = await loadAccountWithRetry(server, main!.publicKey());
+            const mainTrusts = new Set(
+              mainAccount.balances
+                .filter((b): b is Horizon.HorizonApi.BalanceLineAsset => b.asset_type !== 'native' && 'asset_code' in b)
+                .map((b) => `${b.asset_code}:${b.asset_issuer}`),
+            );
+            const missing = foreign.filter((b) => !mainTrusts.has(`${b.asset_code}:${b.asset_issuer}`));
+            if (missing.length > 0) {
+              let trustBuilder = new TransactionBuilder(mainAccount, {
+                fee: await baseFee(server),
+                networkPassphrase: NETWORK_PASSPHRASE,
+              });
+              for (const b of missing) {
+                trustBuilder = trustBuilder.addOperation(
+                  Operation.changeTrust({ asset: new Asset(b.asset_code, b.asset_issuer) }),
+                );
+              }
+              const trustTx = trustBuilder.setTimeout(60).build();
+              trustTx.sign(main!);
+              await setTx('mainTrust', await submitOrThrow(server, trustTx, `trustline na MAIN para ${missing.map((b) => b.asset_code).join(', ')}`));
             }
-            const trustTx = trustBuilder.setTimeout(60).build();
-            trustTx.sign(main!);
-            await setTx('mainTrust', await submitOrThrow(server, trustTx, `trustline na MAIN para ${missing.map((b) => b.asset_code).join(', ')}`));
           }
+
+          const acc = await loadAccountWithRetry(server, wallet.key);
+          let builder = new TransactionBuilder(acc, { fee: await baseFee(server), networkPassphrase: NETWORK_PASSPHRASE });
+          for (const b of toSweep) {
+            builder = builder.addOperation(
+              Operation.payment({
+                destination: ourIssuer(b)?.public_key ?? main!.publicKey(),
+                asset: new Asset(b.asset_code, b.asset_issuer),
+                amount: b.balance,
+              }),
+            );
+          }
+          const tx = builder.setTimeout(60).build();
+          tx.sign(userKp);
+          await setTx('sweep', await submitOrThrow(server, tx, `varredura de tokens da carteira ${wallet.key}`));
         }
 
-        const acc = await loadAccountWithRetry(server, wallet.key);
-        let builder = new TransactionBuilder(acc, { fee: await baseFee(server), networkPassphrase: NETWORK_PASSPHRASE });
-        for (const b of toSweep) {
-          builder = builder.addOperation(
-            Operation.payment({
-              destination: ourIssuer(b)?.public_key ?? main!.publicKey(),
-              asset: new Asset(b.asset_code, b.asset_issuer),
-              amount: b.balance,
-            }),
+        // 2) Remove as trustlines e encerra a conta (accountMerge) numa transação
+        // só: a reserva liberada cobre a taxa e o merge leva todo o XLM restante
+        // para a MAIN_WALLET.
+        const accForClose = await loadAccountWithRetry(server, wallet.key);
+        let closeBuilder = new TransactionBuilder(accForClose, {
+          fee: await baseFee(server),
+          networkPassphrase: NETWORK_PASSPHRASE,
+        });
+        for (const b of nonNative) {
+          closeBuilder = closeBuilder.addOperation(
+            Operation.changeTrust({ asset: new Asset(b.asset_code, b.asset_issuer), limit: '0' }),
           );
         }
-        const tx = builder.setTimeout(60).build();
-        tx.sign(userKp);
-        await setTx('sweep', await submitOrThrow(server, tx, `varredura de tokens da carteira ${wallet.key}`));
+        closeBuilder = closeBuilder.addOperation(Operation.accountMerge({ destination: main!.publicKey() }));
+        const closeTx = closeBuilder.setTimeout(60).build();
+        closeTx.sign(userKp);
+        await setTx('merge', await submitOrThrow(server, closeTx, `encerramento da carteira ${wallet.key}`));
+        closed.push(wallet.key);
       }
 
-      // 2) Remove as trustlines e encerra a conta (accountMerge) numa transação
-      // só: a reserva liberada cobre a taxa e o merge leva todo o XLM restante
-      // para a MAIN_WALLET.
-      const accForClose = await loadAccountWithRetry(server, wallet.key);
-      let closeBuilder = new TransactionBuilder(accForClose, {
-        fee: await baseFee(server),
-        networkPassphrase: NETWORK_PASSPHRASE,
-      });
-      for (const b of nonNative) {
-        closeBuilder = closeBuilder.addOperation(
-          Operation.changeTrust({ asset: new Asset(b.asset_code, b.asset_issuer), limit: '0' }),
-        );
-      }
-      closeBuilder = closeBuilder.addOperation(Operation.accountMerge({ destination: main!.publicKey() }));
-      const closeTx = closeBuilder.setTimeout(60).build();
-      closeTx.sign(userKp);
-      await setTx('merge', await submitOrThrow(server, closeTx, `encerramento da carteira ${wallet.key}`));
-      closed.push(wallet.key);
+      // 3) Arquiva a carteira (sem a secret) e fecha o registro.
+      const closedAt = new Date();
+      await db.collection('wallet').updateOne(
+        { _id: wallet._id },
+        {
+          $set: { closedAt, closedBy: new ObjectId(opts.adminId), closeReason: opts.reason, closureId: closure.insertedId },
+          $unset: { secret: '' },
+        },
+      );
+      await db.collection('walletClosure').updateOne({ _id: closure.insertedId }, { $set: { status: 'done', closedAt } });
+    } catch (err) {
+      // Nenhuma transação entrou e a última foi recusada de forma definitiva
+      // (ou nem chegou a ser enviada): nada mudou on-chain, a tentativa vira
+      // 'failed' (fica no banco, fora da tela e do histórico). Qualquer outra
+      // coisa, inclusive envio sem resposta, fica 'pending' para conferir.
+      const nothingHappened = txsRecorded === 0 && !(err instanceof SubmitUncertainError);
+      await db
+        .collection('walletClosure')
+        .updateOne(
+          { _id: closure.insertedId },
+          { $set: { status: nothingHappened ? 'failed' : 'pending', error: (err as Error)?.message ?? String(err), failedAt: new Date() } },
+        )
+        .catch(() => {});
+      throw new WalletCloseError((err as Error)?.message ?? String(err), !nothingHappened);
     }
-
-    // 3) Arquiva a carteira (sem a secret) e fecha o registro.
-    const closedAt = new Date();
-    await db.collection('wallet').updateOne(
-      { _id: wallet._id },
-      {
-        $set: { closedAt, closedBy: new ObjectId(opts.adminId), closeReason: opts.reason, closureId: closure.insertedId },
-        $unset: { secret: '' },
-      },
-    );
-    await db.collection('walletClosure').updateOne({ _id: closure.insertedId }, { $set: { status: 'done', closedAt } });
   }
 
   if (opts.reason === 'user-deletion') {
@@ -329,7 +393,7 @@ export async function closeUserWallets(
         db.collection('deposit').countDocuments({ user: uid }),
         db.collection('withdraw').countDocuments({ user: uid }),
         db.collection('conversion').countDocuments({ user: uid }),
-        db.collection('walletClosure').countDocuments({ user: uid }),
+        db.collection('walletClosure').countDocuments({ user: uid, status: { $ne: 'failed' } }),
       ]);
       if (deposits + withdraws + conversions + closures > 0) {
         await db.collection('walletClosure').insertOne({

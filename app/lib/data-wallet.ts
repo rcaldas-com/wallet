@@ -38,7 +38,12 @@ export type ClosureSummary = {
   txs: Record<string, string>;
   userName: string | null;
   userEmail: string | null;
+  error: string | null;
 };
+
+// Tentativa recusada antes de qualquer transação (wallet-close.ts): nada
+// mudou on-chain, fica no banco só como registro e não aparece em lugar nenhum.
+const NOT_FAILED = { status: { $ne: 'failed' } };
 
 function toClosureSummary(d: Record<string, unknown>): ClosureSummary {
   const lines = (Array.isArray(d.lines) ? d.lines : []) as {
@@ -54,6 +59,7 @@ function toClosureSummary(d: Record<string, unknown>): ClosureSummary {
     txs: (d.txs as Record<string, string>) ?? {},
     userName: (d.userName as string | null) ?? null,
     userEmail: (d.userEmail as string | null) ?? null,
+    error: (d.error as string | null) ?? null,
   };
 }
 
@@ -87,7 +93,7 @@ export async function listWalletUsersAdmin(): Promise<WalletUserAdminRow[]> {
     if (w.user) keyByUser.set(w.user.toString(), w.key as string);
   }
 
-  const closureDocs = await db.collection('walletClosure').find({}).sort({ startedAt: -1 }).toArray();
+  const closureDocs = await db.collection('walletClosure').find(NOT_FAILED).sort({ startedAt: -1 }).toArray();
   const closuresByUser = new Map<string, ClosureSummary[]>();
   for (const d of closureDocs) {
     const id = String(d.user);
@@ -129,7 +135,7 @@ export async function listDeletedUsersHistory(): Promise<
 > {
   const client = await clientPromise;
   const db = client.db();
-  const closureDocs = await db.collection('walletClosure').find({}).sort({ startedAt: -1 }).toArray();
+  const closureDocs = await db.collection('walletClosure').find(NOT_FAILED).sort({ startedAt: -1 }).toArray();
   const ids = [...new Set(closureDocs.map((d) => String(d.user)))].filter((id) => ObjectId.isValid(id));
   if (ids.length === 0) return [];
   const existing = new Set(
@@ -497,7 +503,7 @@ export async function getUserLedger(userId: string): Promise<LedgerEvent[]> {
     db.collection('deposit').find({ user: uid }, { projection: { coin: 1, amount: 1, valueBrl: 1, timestamp: 1 } }).toArray(),
     db.collection('withdraw').find({ user: uid, status: 'completed' }, { projection: { coin: 1, amount: 1, valueBrl: 1, timestamp: 1, completedAt: 1 } }).toArray(),
     db.collection('conversion').find({ user: uid }).toArray(),
-    db.collection('walletClosure').find({ user: uid }).toArray(),
+    db.collection('walletClosure').find({ user: uid, ...NOT_FAILED }).toArray(),
   ]);
 
   return [
@@ -605,7 +611,7 @@ export async function getUserMovements(userId: string, limit = 100): Promise<Mov
     db.collection('deposit').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
     db.collection('withdraw').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
     db.collection('conversion').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
-    db.collection('walletClosure').find({ user: uid }).sort({ startedAt: -1 }).limit(limit).toArray(),
+    db.collection('walletClosure').find({ user: uid, ...NOT_FAILED }).sort({ startedAt: -1 }).limit(limit).toArray(),
   ]);
 
   const movements: Movement[] = [
