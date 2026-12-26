@@ -9,7 +9,7 @@ const options = {
   serverSelectionTimeoutMS: 5000,
 };
 
-let clientPromise: Promise<MongoClient>;
+let clientPromise: Promise<MongoClient> | undefined;
 
 function getClientPromise(): Promise<MongoClient> {
   if (clientPromise) return clientPromise;
@@ -38,7 +38,19 @@ function getClientPromise(): Promise<MongoClient> {
     clientPromise = new MongoClient(uri, options).connect();
   }
 
-  return clientPromise;
+  // Conexão inicial que falhou não pode ficar memorizada: sem isto, um Mongo
+  // fora no boot do container deixava o app (e o /api/health) quebrado até
+  // reiniciar, mesmo com o Mongo de volta. Depois de conectado, quem reconecta
+  // é o próprio driver.
+  const attempt = clientPromise;
+  attempt.catch((err) => {
+    if (process.env.NODE_ENV !== 'development') {
+      console.error('MongoDB connection error:', err.message);
+    }
+    if (clientPromise === attempt) clientPromise = undefined;
+  });
+
+  return attempt;
 }
 
 // Proxy lazy: adia a conexão para o runtime, evitando erro durante o build
