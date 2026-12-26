@@ -51,6 +51,9 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
+  // `api` fora do matcher inclui /api/health (contrato em HEALTH.md, na raiz
+  // da stack): a sondagem não pode levar 307 pro login, que ela contaria
+  // como "no ar". Se um dia /api entrar no matcher, mantenha api/health fora.
   matcher: [
     '/((?!api|_next/static|_next/image|favicon.ico|manifest.webmanifest|logo.png|opengraph-image|icon|apple-icon).*)',
   ],
