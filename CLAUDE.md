@@ -172,13 +172,52 @@ cadastros não pode esvaziar a MAIN). O web nunca criou chave no cadastro.
 só apaga se a conta comprovadamente não existir; trava no Redis contra clique
 duplo (testado: duas chamadas simultâneas, só uma cria).
 
-## Exclusão de usuário: `POST /api/internal/user-wallets/{preview,close}`
+## Encerramento de carteira: remoção (tela Usuários) e exclusão do usuário
 
-A varredura (tokens nossos voltam ao issuer, de terceiros e XLM vão pra MAIN,
-`accountMerge` da conta) saiu do web (`lib/wallet-sweep.ts`, apagado) pra
-`lib/wallet-close.ts`. O web chama pela rede interna e não tem mais nada da
-Stellar nem a MAIN_WALLET. Destinos fixos no código, nunca da requisição.
-`close` também apaga todos os docs de carteira do usuário, só se tudo deu certo.
+Um só motor, `closeUserWallets(userId, {adminId, reason})` em
+`lib/wallet-close.ts`, com dois motivos:
+- `removal`: botão "Remover carteira" na tela Usuários. Também tira o papel
+  `wallet` do usuário. Para recriar, alguém readiciona o papel no rcaldas e
+  clica em "Criar nova carteira": a conta nova é outra chave, e o histórico
+  antigo continua junto.
+- `user-deletion`: o web chama antes de apagar o usuário (rotas abaixo). Também
+  apaga as carteiras externas, que são só leitura.
+
+A varredura é a mesma nos dois casos. Os tokens nossos voltam ao issuer, que os
+queima. Os tokens de terceiros e o XLM vão pra MAIN, e depois vem o
+`accountMerge` da conta. Os destinos são fixos no código, nunca vêm da
+requisição. Um saque pendente (`status: requested`) bloqueia o encerramento.
+
+**Histórico financeiro nunca é apagado** (decisão do usuário: são transações
+financeiras).
+- O doc `wallet` é arquivado, não apagado: recebe `closedAt`, `closedBy`,
+  `closeReason` e `closureId`, e a `secret` é removida com `$unset`, porque a
+  conta não existe mais. Tudo que lista carteira ativa filtra
+  `closedAt: {$exists:false}` (`ACTIVE_WALLET`). Uma query nova sobre `wallet`
+  precisa desse filtro.
+- A coleção `walletClosure` guarda um doc por conta encerrada: nome e email do
+  usuário naquele momento, o motivo, as linhas varridas com `valueBrl` e os
+  hashes das txs (`mainTrust`/`sweep`/`merge`). O doc nasce `pending` ANTES da
+  primeira tx e vira `done` no fim. Se ficar `pending`, ou se tiver `txs.sweep`
+  sem `done`, o encerramento parou no meio e precisa ser conferido on-chain.
+- Na exclusão de um usuário sem carteira custodiada mas com movimentações, um
+  doc marcador (`walletKey: null`) guarda o nome e o email.
+- As linhas não operacionais de `walletClosure` entram no ledger (posições) e
+  nas movimentações como saída ("⊘ Encerramento"), via `closureExits` em
+  `data-wallet.ts`. Assim a posição zera e não fica "histórico incompleto".
+  O XLM nativo da reserva é operacional e fica de fora.
+- A seção "Usuários excluídos" da tela Usuários lista os encerramentos cujo
+  usuário não existe mais (`listDeletedUsersHistory`).
+
+Levantamento de 12/2026: há um único usuário apagado antes disto que tem
+histórico (`5ea72ee6fd77aea21a8bab9d`, 1 depósito e 2 saques entre 12/2021 e
+01/2022). Não há nome nem email dele em lugar nenhum, nem no dump mais antigo.
+
+### Rotas internas da exclusão: `POST /api/internal/user-wallets/{preview,close}`
+
+A varredura saiu do web (`lib/wallet-sweep.ts`, apagado). O web chama pela
+rede interna e não tem mais nada da Stellar nem a MAIN_WALLET. `close` usa
+`reason: 'user-deletion'`.
 
 Autorização (`lib/internal-admin.ts`): `x-internal-secret` =
 `INTERNAL_TICK_SECRET` **e** `x-admin-session` = token de sessão de um admin

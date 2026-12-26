@@ -161,9 +161,12 @@ export async function getUserMainWallet(userId: string): Promise<WalletDoc | nul
   const client = await clientPromise;
   const wallets = client.db().collection('wallet');
   const uid = new ObjectId(userId);
+  // Carteira encerrada (closedAt, ver wallet-close.ts) fica no banco só como
+  // histórico: nunca é a carteira ativa.
+  const active = { closedAt: { $exists: false } };
   const doc =
-    (await wallets.findOne({ user: uid, type: 'main' })) ||
-    (await wallets.findOne({ user: uid, type: 'stellar' }));
+    (await wallets.findOne({ user: uid, type: 'main', ...active })) ||
+    (await wallets.findOne({ user: uid, type: 'stellar', ...active }));
   if (!doc) return null;
   return {
     _id: doc._id.toString(),

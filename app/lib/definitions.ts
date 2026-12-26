@@ -75,6 +75,9 @@ export type FileAttachment = {
 export type Movement = {
   _id: string;
   kind: 'deposit' | 'withdraw' | 'conversion';
+  // Saída gerada pelo encerramento da carteira (walletClosure), não um pedido
+  // de saque: kind fica 'withdraw' pra entrar nas mesmas contas.
+  closure?: boolean;
   amount: string;
   coin: string;
   desc?: string | null;

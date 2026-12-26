@@ -309,6 +309,10 @@ export default async function DashboardPage() {
                                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
                                   <span className="text-lg leading-none">↓</span> Depósito
                                 </span>
+                              ) : m.closure ? (
+                                <span className="inline-flex items-center gap-1 text-gray-600 dark:text-zinc-400">
+                                  <span className="text-lg leading-none">⊘</span> Encerramento
+                                </span>
                               ) : m.kind === 'withdraw' ? (
                                 <span className="inline-flex flex-wrap items-center gap-1 text-amber-700 dark:text-amber-400">
                                   <span className="text-lg leading-none">↑</span> Saque

@@ -14,7 +14,7 @@ export async function listUsersWithCustodialWallet(): Promise<UserOption[]> {
   // (mongodb.ts, apiStrict), que não aceita o comando distinct.
   const owners = await db
     .collection('wallet')
-    .find({ type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] } }, { projection: { user: 1 } })
+    .find({ type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] }, closedAt: { $exists: false } }, { projection: { user: 1 } })
     .toArray();
   const ids = [...new Map(owners.filter((w) => w.user).map((w) => [w.user.toString(), w.user])).values()];
   if (ids.length === 0) return [];
@@ -26,6 +26,37 @@ export async function listUsersWithCustodialWallet(): Promise<UserOption[]> {
   return docs.map((d) => ({ _id: d._id.toString(), name: d.name, email: d.email }));
 }
 
+// Encerramento de carteira (coleção walletClosure, ver wallet-close.ts) como a
+// tela Usuários mostra: só as moedas do usuário (sem o XLM operacional).
+export type ClosureSummary = {
+  id: string;
+  walletKey: string | null;
+  reason: 'removal' | 'user-deletion';
+  status: 'pending' | 'done';
+  at: Date;
+  lines: { coin: string; amount: string; destination: 'issuer' | 'main'; valueBrl: number | null }[];
+  txs: Record<string, string>;
+  userName: string | null;
+  userEmail: string | null;
+};
+
+function toClosureSummary(d: Record<string, unknown>): ClosureSummary {
+  const lines = (Array.isArray(d.lines) ? d.lines : []) as {
+    coin: string; amount: string; destination: 'issuer' | 'main'; valueBrl: number | null; operational?: boolean;
+  }[];
+  return {
+    id: String(d._id),
+    walletKey: (d.walletKey as string | null) ?? null,
+    reason: d.reason as ClosureSummary['reason'],
+    status: d.status as ClosureSummary['status'],
+    at: (d.closedAt ?? d.startedAt) as Date,
+    lines: lines.filter((l) => !l.operational).map(({ coin, amount, destination, valueBrl }) => ({ coin, amount, destination, valueBrl })),
+    txs: (d.txs as Record<string, string>) ?? {},
+    userName: (d.userName as string | null) ?? null,
+    userEmail: (d.userEmail as string | null) ?? null,
+  };
+}
+
 export type WalletUserAdminRow = {
   userId: string;
   name: string;
@@ -33,17 +64,22 @@ export type WalletUserAdminRow = {
   // Tem o papel 'wallet' (dado no web, em Configurações > Usuários) ou é admin.
   enabled: boolean;
   isActive: boolean;
+  isMaster: boolean;
   custodialKey: string | null;
+  closures: ClosureSummary[];
 };
 
-// Tela Usuários: quem está habilitado a usar o wallet e/ou já tem carteira
-// custodiada (inclusive quem perdeu o papel depois — a carteira continua lá).
+// Tela Usuários: quem está habilitado a usar o wallet, tem carteira custodiada
+// ativa ou já teve uma encerrada (histórico).
 export async function listWalletUsersAdmin(): Promise<WalletUserAdminRow[]> {
   const client = await clientPromise;
   const db = client.db();
   const custodial = await db
     .collection('wallet')
-    .find({ type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] } }, { projection: { user: 1, key: 1, type: 1 } })
+    .find(
+      { type: { $in: ['main', 'stellar'] }, secret: { $nin: [null, ''] }, closedAt: { $exists: false } },
+      { projection: { user: 1, key: 1, type: 1 } },
+    )
     .toArray();
   // 'main' tem prioridade sobre 'stellar' (mesma regra de getUserMainWallet).
   const keyByUser = new Map<string, string>();
@@ -51,10 +87,17 @@ export async function listWalletUsersAdmin(): Promise<WalletUserAdminRow[]> {
     if (w.user) keyByUser.set(w.user.toString(), w.key as string);
   }
 
+  const closureDocs = await db.collection('walletClosure').find({}).sort({ startedAt: -1 }).toArray();
+  const closuresByUser = new Map<string, ClosureSummary[]>();
+  for (const d of closureDocs) {
+    const id = String(d.user);
+    closuresByUser.set(id, [...(closuresByUser.get(id) ?? []), toClosureSummary(d)]);
+  }
+
   const or: Record<string, unknown>[] = [
     { roles: 'wallet' },
     { globalRole: 'admin' },
-    { _id: { $in: [...keyByUser.keys()].map((id) => new ObjectId(id)) } },
+    { _id: { $in: [...keyByUser.keys(), ...closuresByUser.keys()].filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id)) } },
   ];
   if (MASTER_ADMIN_EMAIL) or.push({ email: MASTER_ADMIN_EMAIL });
 
@@ -72,9 +115,41 @@ export async function listWalletUsersAdmin(): Promise<WalletUserAdminRow[]> {
       email: d.email || '',
       enabled: roles.includes('wallet') || d.globalRole === 'admin' || isMasterAdmin(d.email),
       isActive: d.isActive !== false,
+      isMaster: isMasterAdmin(d.email),
       custodialKey: keyByUser.get(userId) ?? null,
+      closures: closuresByUser.get(userId) ?? [],
     };
   });
+}
+
+// Usuários excluídos com histórico: encerramentos cujo usuário não existe
+// mais. Nome e email vêm do próprio registro (gravados na exclusão).
+export async function listDeletedUsersHistory(): Promise<
+  { userId: string; name: string | null; email: string | null; closures: ClosureSummary[]; movements: number }[]
+> {
+  const client = await clientPromise;
+  const db = client.db();
+  const closureDocs = await db.collection('walletClosure').find({}).sort({ startedAt: -1 }).toArray();
+  const ids = [...new Set(closureDocs.map((d) => String(d.user)))].filter((id) => ObjectId.isValid(id));
+  if (ids.length === 0) return [];
+  const existing = new Set(
+    (await db.collection('user').find({ _id: { $in: ids.map((id) => new ObjectId(id)) } }, { projection: { _id: 1 } }).toArray()).map(
+      (u) => u._id.toString(),
+    ),
+  );
+  const deleted = ids.filter((id) => !existing.has(id));
+  return Promise.all(
+    deleted.map(async (userId) => {
+      const closures = closureDocs.filter((d) => String(d.user) === userId).map(toClosureSummary);
+      const uid = new ObjectId(userId);
+      const counts = await Promise.all(
+        ['deposit', 'withdraw', 'conversion'].map((c) => db.collection(c).countDocuments({ user: uid })),
+      );
+      // O registro mais recente com nome (a exclusão grava por último).
+      const named = closures.find((c) => c.userName || c.userEmail);
+      return { userId, name: named?.userName ?? null, email: named?.userEmail ?? null, closures, movements: counts.reduce((a, b) => a + b, 0) };
+    }),
+  );
 }
 
 // Nome de um usuário por id.
@@ -96,7 +171,7 @@ export async function listAllWallets(): Promise<
   const docs = await client
     .db()
     .collection('wallet')
-    .find({}, { projection: { user: 1, key: 1, type: 1 } })
+    .find({ closedAt: { $exists: false } }, { projection: { user: 1, key: 1, type: 1 } })
     .toArray();
   return docs
     .filter((d) => d.user && d.key)
@@ -384,6 +459,31 @@ export async function recordConversion(params: {
   });
 }
 
+// Saídas de um encerramento de carteira (walletClosure): as moedas do usuário
+// que a varredura levou — nunca o XLM operacional. Encerramento ainda
+// 'pending' só conta se a varredura chegou a rodar (txs.sweep).
+function closureExits(docs: Record<string, unknown>[]): {
+  id: string; at: Date; coin: string; qty: number; valueBrl: number | null; destination: 'issuer' | 'main';
+}[] {
+  return docs.flatMap((d) => {
+    const txs = (d.txs as Record<string, string> | undefined) ?? {};
+    if (d.status !== 'done' && !txs.sweep) return [];
+    const lines = (Array.isArray(d.lines) ? d.lines : []) as {
+      coin: string; amount: string; destination: 'issuer' | 'main'; valueBrl: number | null; operational?: boolean;
+    }[];
+    return lines
+      .filter((l) => !l.operational && Number(l.amount) > 0)
+      .map((l) => ({
+        id: `${String(d._id)}:${l.coin}`,
+        at: (d.closedAt ?? d.startedAt) as Date,
+        coin: l.coin,
+        qty: Number(l.amount),
+        valueBrl: l.valueBrl ?? null,
+        destination: l.destination,
+      }));
+  });
+}
+
 // Histórico COMPLETO de movimentos que mexem em posição (não o recorte de
 // getUserMovements, que limita a 100 — o custo médio depende de tudo desde a
 // primeira entrada). Saque só conta depois de concluído: enquanto está só
@@ -393,13 +493,17 @@ export async function getUserLedger(userId: string): Promise<LedgerEvent[]> {
   const db = client.db();
   const uid = new ObjectId(userId);
 
-  const [deposits, withdraws, conversions] = await Promise.all([
+  const [deposits, withdraws, conversions, closures] = await Promise.all([
     db.collection('deposit').find({ user: uid }, { projection: { coin: 1, amount: 1, valueBrl: 1, timestamp: 1 } }).toArray(),
     db.collection('withdraw').find({ user: uid, status: 'completed' }, { projection: { coin: 1, amount: 1, valueBrl: 1, timestamp: 1, completedAt: 1 } }).toArray(),
     db.collection('conversion').find({ user: uid }).toArray(),
+    db.collection('walletClosure').find({ user: uid }).toArray(),
   ]);
 
   return [
+    // Encerramento de carteira: cada moeda varrida sai como um saque
+    // concluído (zera a posição). Pendente só conta se a varredura rodou.
+    ...closureExits(closures).map((e): LedgerEvent => ({ kind: 'withdraw', ...e })),
     ...deposits.map((d): LedgerEvent => ({
       kind: 'deposit',
       id: d._id.toString(),
@@ -497,13 +601,27 @@ export async function getUserMovements(userId: string, limit = 100): Promise<Mov
   const db = client.db();
   const uid = new ObjectId(userId);
 
-  const [deposits, withdraws, conversions] = await Promise.all([
+  const [deposits, withdraws, conversions, closures] = await Promise.all([
     db.collection('deposit').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
     db.collection('withdraw').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
     db.collection('conversion').find({ user: uid }).sort({ timestamp: -1 }).limit(limit).toArray(),
+    db.collection('walletClosure').find({ user: uid }).sort({ startedAt: -1 }).limit(limit).toArray(),
   ]);
 
   const movements: Movement[] = [
+    ...closureExits(closures).map((e) => ({
+      _id: e.id,
+      kind: 'withdraw' as const,
+      closure: true,
+      amount: String(e.qty),
+      coin: e.coin,
+      desc: e.destination === 'issuer' ? 'Encerramento da carteira: devolvido ao emissor' : 'Encerramento da carteira: enviado à conta principal',
+      status: 'completed',
+      timestamp: e.at,
+      fileUrl: null,
+      fileName: null,
+      valueBrl: e.valueBrl,
+    })),
     ...deposits.map((d) => ({
       _id: d._id.toString(),
       kind: 'deposit' as const,

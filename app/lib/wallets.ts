@@ -28,7 +28,11 @@ type WalletDocLite = { userId: string; key: string; type: string; secret?: strin
 // está no banco (cifrado, ver secret-box.ts); readWallet abre na hora de usar.
 export async function listWalletsForReading(filter?: { userId?: string }): Promise<WalletDocLite[]> {
   const client = await clientPromise;
-  const query = filter?.userId ? { user: new ObjectId(filter.userId) } : {};
+  // Carteiras encerradas (closedAt) ficam fora: são só histórico.
+  const query = {
+    ...(filter?.userId ? { user: new ObjectId(filter.userId) } : {}),
+    closedAt: { $exists: false },
+  };
   const docs = await client
     .db()
     .collection('wallet')
